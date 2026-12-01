@@ -8,28 +8,28 @@ import { normalizePath } from "./utils/paths.ts";
 import { stripBom } from "./utils/text.ts";
 
 // =============================================================================
-// Package Detection
+// 包探测：判断当前运行形态（Bun 编译二进制 / Bun 运行时 / esbuild 打包的 Node）
 // =============================================================================
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 /**
- * Detect if we're running as a Bun compiled binary.
- * Bun binaries have import.meta.url containing "$bunfs", "~BUN", or "%7EBUN" (Bun's virtual filesystem path)
+ * 判断是否运行在 Bun 编译出的单文件二进制中。
+ * 这种二进制的 import.meta.url 会包含 "$bunfs"、"~BUN" 或 "%7EBUN"（Bun 的虚拟文件系统路径）。
  */
 export const isBunBinary =
 	import.meta.url.includes("$bunfs") || import.meta.url.includes("~BUN") || import.meta.url.includes("%7EBUN");
 
-/** Detect if Bun is the runtime (compiled binary or bun run) */
+/** 判断运行时是否为 Bun（编译后的二进制，或通过 bun run 启动） */
 export const isBunRuntime = !!process.versions.bun;
 
-/** Detect the esbuild-bundled Node.js distribution. */
+/** 判断是否运行在 esbuild 打包过的 Node.js 发行版中（构建时通过 define 注入 PI_BUNDLED_NODE）。 */
 declare const PI_BUNDLED_NODE: boolean;
 export const isBundledNode = typeof PI_BUNDLED_NODE !== "undefined" && PI_BUNDLED_NODE;
 
 // =============================================================================
-// Install Method Detection
+// 安装方式探测与自更新命令生成
 // =============================================================================
 
 export type InstallMethod = "bun-binary" | "npm" | "pnpm" | "yarn" | "bun" | "unknown";
@@ -76,6 +76,12 @@ function makeSelfUpdateCommandStep(command: string, args: string[]): SelfUpdateC
 	};
 }
 
+/**
+ * 猜测当前 pi 是如何安装的。
+ *
+ * 依据运行路径中的特征目录（pnpm、yarn、bun、npm 的全局安装目录）判断，只用于给出更新建议，
+ * 因此无法确定时返回 "unknown" 而不是抛错。
+ */
 export function detectInstallMethod(): InstallMethod {
 	if (isBunBinary) {
 		return "bun-binary";
@@ -99,6 +105,10 @@ export function detectInstallMethod(): InstallMethod {
 	return "unknown";
 }
 
+/**
+ * 在没有 `npm root -g` 输出时，从包所在路径反推 npm 全局安装的 node_modules 根目录与 prefix。
+ * 只有在路径形如 `<prefix>/lib/node_modules/<包名>` 时才敢下结论，否则返回 undefined。
+ */
 function getInferredNpmInstall(): { root: string; prefix: string } | undefined {
 	const packageDir = getPackageDir();
 	const path = process.platform === "win32" || packageDir.includes("\\") ? win32 : { basename, dirname };
@@ -112,12 +122,15 @@ function getInferredNpmInstall(): { root: string; prefix: string } | undefined {
 	if (!root) return undefined;
 	const rootParent = path.dirname(root);
 	if (path.basename(rootParent) === "lib") return { root, prefix: path.dirname(rootParent) };
-	// Windows global npm prefixes use `<prefix>\\node_modules`, which is
-	// indistinguishable from local project installs by path shape alone. Do not
-	// infer unsupported Windows custom prefixes without `npm root -g` evidence.
+	// Windows 下 npm 全局前缀是 `<prefix>\\node_modules`，仅看路径形状无法与本地项目安装
+	// 区分。因此没有 `npm root -g` 的实际证据时，不要去猜 Windows 的自定义 prefix。
 	return undefined;
 }
 
+/**
+ * 按安装方式拼出对应的更新命令（含替换包名时先卸载旧包的两步命令）。
+ * 注意这里只生成命令，不校验是否真的由全局包管理器托管。
+ */
 function getSelfUpdateCommandForMethod(
 	method: InstallMethod,
 	installedPackageName: string,
@@ -173,9 +186,8 @@ function getSelfUpdateCommandForMethod(
 			const [command = "npm", ...npmArgs] = npmCommand ?? [];
 			const inferred = npmCommand?.length ? undefined : getInferredNpmInstall();
 			const prefixArgs = [...npmArgs, ...(inferred ? ["--prefix", inferred.prefix] : [])];
-			// pi.dev advertises releases immediately, so a configured npm age gate would
-			// block the update. npm has no per-package age gate, so this also lets new
-			// transitive dependency releases through. Managed installs avoid this.
+			// pi.dev 上发布即对外可见，如果 npm 配了“新版本发布后需等待 N 天”的门槛就会挡住更新。
+			// npm 没有按包粒度的该配置，所以这里顺带放行了新的传递依赖版本；托管安装不会有这问题。
 			const installStep = makeSelfUpdateCommandStep(command, [
 				...prefixArgs,
 				"install",
@@ -195,6 +207,10 @@ function getSelfUpdateCommandForMethod(
 	}
 }
 
+/**
+ * 同步执行一个命令并返回其 stdout。
+ * 默认失败即返回 undefined；requireSuccess 为 true 时改为抛出带原因的异常。
+ */
 function readCommandOutput(
 	command: string,
 	args: string[],
@@ -212,6 +228,7 @@ function readCommandOutput(
 	return undefined;
 }
 
+/** 查询各包管理器的全局 node_modules 根目录列表，用于判断安装是否由全局包管理器托管。 */
 function getGlobalPackageRoots(method: InstallMethod, _packageName: string, npmCommand?: string[]): string[] {
 	switch (method) {
 		case "npm": {
@@ -257,6 +274,10 @@ function getGlobalPackageRoots(method: InstallMethod, _packageName: string, npmC
 	}
 }
 
+/**
+ * 把一个路径规整成可用于比较的形式：绝对化、可选解析软链、Windows 下转小写。
+ * 路径不存在或软链解析失败时返回 undefined，调用方自行忽略。
+ */
 function normalizeExistingPathForComparison(path: string, resolveSymlinks: boolean): string | undefined {
 	const resolvedPath = resolve(path);
 	if (!existsSync(resolvedPath)) {
@@ -276,6 +297,7 @@ function normalizeExistingPathForComparison(path: string, resolveSymlinks: boole
 	return normalizedPath;
 }
 
+/** 返回一个路径的多种比较用变体（原样 + 解析软链后），去重后供前缀匹配使用。 */
 function getPathComparisonCandidates(path: string): string[] {
 	return Array.from(
 		new Set(
@@ -286,6 +308,7 @@ function getPathComparisonCandidates(path: string): string[] {
 	);
 }
 
+/** 从入口脚本（process.argv[1]）向上查找，找到最近的含 package.json 的目录。 */
 function getEntrypointPackageDir(): string | undefined {
 	const entrypoint = process.argv[1];
 	if (!entrypoint) return undefined;
@@ -299,6 +322,7 @@ function getEntrypointPackageDir(): string | undefined {
 	return undefined;
 }
 
+/** 判断包目录及其父目录是否可写，不可写时本进程无法自行更新。 */
 function isSelfUpdatePathWritable(): boolean {
 	const packageDir = getPackageDir();
 	try {
@@ -310,6 +334,10 @@ function isSelfUpdatePathWritable(): boolean {
 	}
 }
 
+/**
+ * 判断当前包目录是否落在某个包管理器的全局根目录下（即由该包管理器托管安装）。
+ * 同时用包目录和入口脚本目录两种来源，以兼容软链、bin shim 等场景。
+ */
 function isManagedByGlobalPackageManager(method: InstallMethod, packageName: string, npmCommand?: string[]): boolean {
 	const packageDirs = [getPackageDir(), getEntrypointPackageDir()].filter((dir): dir is string => !!dir);
 	const packageDirCandidates = packageDirs.flatMap((dir) => getPathComparisonCandidates(dir));
@@ -321,6 +349,10 @@ function isManagedByGlobalPackageManager(method: InstallMethod, packageName: str
 	});
 }
 
+/**
+ * 返回可用于自更新的命令：只有安装方式可识别、且确实由全局包管理器托管、
+ * 且路径可写时才返回；否则返回 undefined，表示应当提示用户手动更新。
+ */
 export function getSelfUpdateCommand(
 	packageName: string,
 	npmCommand?: string[],
@@ -334,6 +366,9 @@ export function getSelfUpdateCommand(
 	return command;
 }
 
+/**
+ * 在当前安装无法自动更新时，给出面向用户的说明文案（去哪里下载，或该用哪个命令）。
+ */
 export function getSelfUpdateUnavailableInstruction(
 	packageName: string,
 	npmCommand?: string[],
@@ -354,6 +389,7 @@ export function getSelfUpdateUnavailableInstruction(
 	return `Update ${target.installSpec} using the package manager, wrapper, or source checkout that provides this installation.`;
 }
 
+/** 给出通用的更新提示：能自动更新就提示执行的命令，否则退回到不可用说明。 */
 export function getUpdateInstruction(packageName: string): string {
 	const method = detectInstallMethod();
 	const command = getSelfUpdateCommandForMethod(method, packageName);
@@ -364,22 +400,22 @@ export function getUpdateInstruction(packageName: string): string {
 }
 
 // =============================================================================
-// Package Asset Paths (shipped with executable)
+// 随包分发的资源路径（主题、package.json、README、CHANGELOG 等）
 // =============================================================================
 
 /**
- * Get the base directory for resolving package assets (themes, package.json, README.md, CHANGELOG.md).
- * - For Bun binary: returns the directory containing the executable
- * - For Node.js: returns the package root containing package.json
- * - Ignores Bun binary metadata copied into dist/ when the package root is available
+ * 从 startDir 向上查找包根目录（用于解析主题、package.json、README、CHANGELOG 等随包资源）。
+ * - Bun 二进制：返回可执行文件所在目录
+ * - Node.js：返回包含 package.json 的包根目录
+ * - 包根可用时，忽略打包时复制到 dist/ 里的 Bun 元数据
  */
 export function findNodePackageDir(startDir: string): string {
 	let dir = startDir;
 	while (dir !== dirname(dir)) {
 		if (existsSync(join(dir, "package.json"))) {
 			const parent = dirname(dir);
-			// build:binary places Bun's metadata inside dist/. Node still needs the
-			// package root so its dist-relative asset paths do not become dist/dist/.
+			// build:binary 会把 Bun 的元数据放进 dist/。这时 Node 仍需拿到包根目录，
+			// 否则 dist 相对的资源路径会变成 dist/dist/。
 			if (basename(dir) === "dist" && existsSync(join(parent, "package.json"))) {
 				return parent;
 			}
@@ -391,40 +427,40 @@ export function findNodePackageDir(startDir: string): string {
 }
 
 export function getPackageDir(): string {
-	// Allow override via environment variable (useful for Nix/Guix where store paths tokenize poorly)
+	// 允许通过环境变量覆盖（Nix/Guix 的 store 路径切分不友好，需要手动指定）
 	const envDir = process.env.PI_PACKAGE_DIR;
 	if (envDir) {
 		return normalizePath(envDir);
 	}
 
 	if (isBunBinary) {
-		// Bun binary: process.execPath points to the compiled executable
+		// Bun 二进制：process.execPath 指向编译后的可执行文件
 		return dirname(process.execPath);
 	}
 	return findNodePackageDir(__dirname);
 }
 
 /**
- * Get path to built-in themes directory (shipped with package)
- * - For Bun binary: theme/ next to executable
- * - For Node.js (dist/): dist/modes/interactive/theme/
- * - For source (src/): src/modes/interactive/theme/
+ * 获取内置主题目录（随包分发）
+ * - Bun 二进制：可执行文件旁的 theme/
+ * - Node.js（dist/）：dist/modes/interactive/theme/
+ * - 源码（src/）：src/modes/interactive/theme/
  */
 export function getThemesDir(): string {
 	if (isBunBinary) {
 		return join(getPackageDir(), "theme");
 	}
-	// Theme is in modes/interactive/theme/ relative to src/ or dist/
+	// 主题位于相对 src/ 或 dist/ 的 modes/interactive/theme/ 下
 	const packageDir = getPackageDir();
 	const srcOrDist = existsSync(join(packageDir, "src")) ? "src" : "dist";
 	return join(packageDir, srcOrDist, "modes", "interactive", "theme");
 }
 
 /**
- * Get path to HTML export template directory (shipped with package)
- * - For Bun binary: export-html/ next to executable
- * - For Node.js (dist/): dist/core/export-html/
- * - For source (src/): src/core/export-html/
+ * 获取 HTML 导出模板目录（随包分发）
+ * - Bun 二进制：可执行文件旁的 export-html/
+ * - Node.js（dist/）：dist/core/export-html/
+ * - 源码（src/）：src/core/export-html/
  */
 export function getExportTemplateDir(): string {
 	if (isBunBinary) {
@@ -435,36 +471,36 @@ export function getExportTemplateDir(): string {
 	return join(packageDir, srcOrDist, "core", "export-html");
 }
 
-/** Get path to package.json */
+/** 获取 package.json 路径 */
 export function getPackageJsonPath(): string {
 	return join(getPackageDir(), "package.json");
 }
 
-/** Get path to README.md */
+/** 获取 README.md 路径 */
 export function getReadmePath(): string {
 	return resolve(join(getPackageDir(), "README.md"));
 }
 
-/** Get path to docs directory */
+/** 获取 docs 目录路径 */
 export function getDocsPath(): string {
 	return resolve(join(getPackageDir(), "docs"));
 }
 
-/** Get path to examples directory */
+/** 获取 examples 目录路径 */
 export function getExamplesPath(): string {
 	return resolve(join(getPackageDir(), "examples"));
 }
 
-/** Get path to CHANGELOG.md */
+/** 获取 CHANGELOG.md 路径 */
 export function getChangelogPath(): string {
 	return resolve(join(getPackageDir(), "CHANGELOG.md"));
 }
 
 /**
- * Get path to built-in interactive assets directory.
- * - For Bun binary: assets/ next to executable
- * - For Node.js (dist/): dist/modes/interactive/assets/
- * - For source (src/): src/modes/interactive/assets/
+ * 获取内置交互界面资源目录。
+ * - Bun 二进制：可执行文件旁的 assets/
+ * - Node.js（dist/）：dist/modes/interactive/assets/
+ * - 源码（src/）：src/modes/interactive/assets/
  */
 export function getInteractiveAssetsDir(): string {
 	if (isBunBinary) {
@@ -475,35 +511,35 @@ export function getInteractiveAssetsDir(): string {
 	return join(packageDir, srcOrDist, "modes", "interactive", "assets");
 }
 
-/** Get path to a bundled interactive asset */
+/** 获取某个内置交互界面资源的完整路径 */
 export function getBundledInteractiveAssetPath(name: string): string {
 	return join(getInteractiveAssetsDir(), name);
 }
 
 let quickJSWasmPath: string | undefined;
 
-/** Called by the Bun entry with the path of the QuickJS wasm file embedded in the compiled executable. */
+/** 由 Bun 入口调用，传入编译进可执行文件的 QuickJS wasm 文件路径。 */
 export function setEmbeddedQuickJSWasmPath(path: string): void {
 	quickJSWasmPath = path;
 }
 
 /**
- * Get path to `quickjs-wasi/quickjs.wasm`, the VM that runs codemode scripts. Resolved once so the
- * compiled module cached per path keeps working after an update removes this install (#10439).
+ * 获取 `quickjs-wasi/quickjs.wasm` 的路径，即运行 codemode 脚本的虚拟机。
+ * 只解析一次并缓存：按 path 缓存的已编译模块需要在更新删掉本安装后仍可用（#10439）。
  */
 export function getQuickJSWasmPath(): string {
 	quickJSWasmPath ??= createRequire(import.meta.url).resolve("quickjs-wasi/quickjs.wasm");
 	return quickJSWasmPath;
 }
 
-/** Resolve the codemode worker entry for a release runtime. */
+/** 按运行时类型解析 codemode worker 的入口标识。 */
 export function resolveCodemodeWorkerSpecifier(
 	runtime: "bun-binary" | "bundled-node" | "unbundled",
 	moduleUrl: string,
 ): string | URL | undefined {
-	// Bun embeds explicit source entrypoints, but on Windows Bun 1.3 cannot map an absolute
-	// B:\~BUN URL back to one. A relative string with the original source extension works on
-	// every Bun platform.
+	// Bun 会内嵌显式指定的源码入口，但在 Windows 上 Bun 1.3 无法把绝对的
+	// B:\~BUN URL 映射回入口。因此改用保留原始源码扩展名的相对字符串，
+	// 这样在所有 Bun 平台上都能工作。
 	if (runtime === "bun-binary") return "./src/extensions/codemode/worker.ts";
 	if (runtime === "bundled-node") return new URL("./codemode-worker.js", moduleUrl);
 	return undefined;
@@ -512,31 +548,31 @@ export function resolveCodemodeWorkerSpecifier(
 let codemodeWorkerDataUrl: URL | undefined;
 
 /**
- * Get the codemode worker entry, or undefined to use the worker that ships next to pi-codemode.
- * The Bun and Node release builds both pass the worker as an extra entrypoint.
+ * 获取 codemode worker 入口；返回 undefined 表示使用 pi-codemode 旁边自带的 worker。
+ * Bun 与 Node 的 release 构建都会把该 worker 作为额外入口点打包进去。
  */
 export function getCodemodeWorkerSpecifier(): string | URL | undefined {
 	const runtime = isBunBinary ? "bun-binary" : isBundledNode ? "bundled-node" : "unbundled";
 	const specifier = resolveCodemodeWorkerSpecifier(runtime, import.meta.url);
 	if (runtime !== "bundled-node" || !(specifier instanceof URL)) return specifier;
-	// Spawn workers from an in-memory copy. An update replaces or deletes the file while this
-	// process keeps running (#10439). The bundle build keeps the worker free of relative imports
-	// and import.meta, so it runs from a data: URL.
+	// 用内存中的副本启动 worker：更新会在本进程仍运行时替换或删除该文件（#10439）。
+	// 打包后的 worker 不含相对导入与 import.meta，所以可以直接用 data: URL 运行。
 	codemodeWorkerDataUrl ??= new URL(`data:text/javascript;base64,${readFileSync(specifier).toString("base64")}`);
 	return codemodeWorkerDataUrl;
 }
 
+/** 磁盘上的安装变化：版本变了，或者包已不存在。 */
 export type InstallChange = { kind: "updated"; version: string } | { kind: "removed" };
 
 /**
- * Detect that the package this process runs from changed on disk, for example after `pi update`
- * in another terminal. Code loaded on demand can then be missing or from another version.
+ * 检测本进程所运行的包是否已在磁盘上发生变化，例如在另一个终端里执行了 `pi update`。
+ * 变化后按需加载的代码可能已缺失，或来自另一个版本。
  *
- * Checks the package.json read at startup. Resolving it again would walk up past a deleted install
- * and could find an unrelated package.json, such as one in the home directory.
+ * 检查的是启动时读到的那个 package.json。重新解析会从已删除的安装目录向上查找，
+ * 可能命中一个无关的 package.json（比如用户主目录下的那个）。
  */
 export function detectInstallChange(packageJsonPath = startupPackageJsonPath): InstallChange | undefined {
-	// The Bun binary embeds its code, so replacing the executable does not affect this process.
+	// Bun 二进制把代码内嵌在可执行文件中，替换可执行文件不影响本进程。
 	if (isBunBinary || !packageJsonPath) return undefined;
 	let installed: PackageJson;
 	try {
@@ -550,7 +586,7 @@ export function detectInstallChange(packageJsonPath = startupPackageJsonPath): I
 }
 
 // =============================================================================
-// App Config (from package.json piConfig)
+// 应用配置（来自 package.json 的 piConfig）
 // =============================================================================
 
 interface PackageJson {
@@ -563,7 +599,7 @@ interface PackageJson {
 }
 
 let pkg: PackageJson = {};
-/** The package.json this process started from, if one existed. */
+/** 本进程启动时读到的 package.json 路径（若存在）。 */
 let startupPackageJsonPath: string | undefined;
 try {
 	const packageJsonPath = getPackageJsonPath();
@@ -581,27 +617,28 @@ export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
 export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";
 export const VERSION: string = pkg.version || "0.0.0";
 
-// e.g., PI_CODING_AGENT_DIR or TAU_CODING_AGENT_DIR
+// 例：PI_CODING_AGENT_DIR 或 TAU_CODING_AGENT_DIR
 export const ENV_AGENT_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`;
 export const ENV_SESSION_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_SESSION_DIR`;
 
+/** 将路径中的 ~ 展开并规整（实际委托给 normalizePath）。 */
 export function expandTildePath(path: string): string {
 	return normalizePath(path);
 }
 
 const DEFAULT_SHARE_VIEWER_URL = "https://pi.dev/session/";
 
-/** Get the share viewer URL for a gist ID. */
+/** 获取某个 gist ID 对应的分享查看页 URL。 */
 export function getShareViewerUrl(gistId: string): string {
 	const baseUrl = process.env.PI_SHARE_VIEWER_URL || DEFAULT_SHARE_VIEWER_URL;
 	return `${baseUrl}#${gistId}`;
 }
 
 // =============================================================================
-// User Config Paths (~/.pi/agent/*)
+// 用户配置路径（~/.pi/agent/*）
 // =============================================================================
 
-/** Get the agent config directory (e.g., ~/.pi/agent/) */
+/** 获取 agent 配置目录（如 ~/.pi/agent/） */
 export function getAgentDir(): string {
 	const envDir = process.env[ENV_AGENT_DIR];
 	if (envDir) {
@@ -610,47 +647,47 @@ export function getAgentDir(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 
-/** Get path to user's custom themes directory */
+/** 获取用户自定义主题目录路径 */
 export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");
 }
 
-/** Get path to models.json */
+/** 获取 models.json 路径 */
 export function getModelsPath(): string {
 	return join(getAgentDir(), "models.json");
 }
 
-/** Get path to auth.json */
+/** 获取 auth.json 路径 */
 export function getAuthPath(): string {
 	return join(getAgentDir(), "auth.json");
 }
 
-/** Get path to settings.json */
+/** 获取 settings.json 路径 */
 export function getSettingsPath(): string {
 	return join(getAgentDir(), "settings.json");
 }
 
-/** Get path to tools directory */
+/** 获取工具（tools）目录路径 */
 export function getToolsDir(): string {
 	return join(getAgentDir(), "tools");
 }
 
-/** Get path to managed binaries directory (fd, rg) */
+/** 获取受管二进制目录路径（fd、rg） */
 export function getBinDir(): string {
 	return join(getAgentDir(), "bin");
 }
 
-/** Get path to prompt templates directory */
+/** 获取提示词模板目录路径 */
 export function getPromptsDir(): string {
 	return join(getAgentDir(), "prompts");
 }
 
-/** Get path to sessions directory */
+/** 获取会话（sessions）目录路径 */
 export function getSessionsDir(): string {
 	return join(getAgentDir(), "sessions");
 }
 
-/** Get path to debug log file */
+/** 获取调试日志文件路径 */
 export function getDebugLogPath(): string {
 	return join(getAgentDir(), `${APP_NAME}-debug.log`);
 }
